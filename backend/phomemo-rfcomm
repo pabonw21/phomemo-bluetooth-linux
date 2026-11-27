@@ -12,6 +12,7 @@ import os
 import time
 import socket
 import select
+import fcntl
 import re
 import ctypes
 
@@ -25,9 +26,19 @@ CUPS_BACKEND_CANCEL = 5
 CUPS_BACKEND_RETRY = 6
 CUPS_BACKEND_RETRY_CURRENT = 7
 
-# CUPS Sidechannel Commands & Statuses
+# CUPS File Descriptors & Sidechannel Constants (from <cups/sidechannel.h>)
+CUPS_BC_FD = 3
+CUPS_SC_FD = 4
+CUPS_SC_CMD_SOFT_RESET = 1
 CUPS_SC_CMD_DRAIN_OUTPUT = 2
-CUPS_SC_STATUS_OK = 1  # Note: cups_sc_status_e: CUPS_SC_STATUS_NONE=0, CUPS_SC_STATUS_OK=1
+CUPS_SC_CMD_GET_BIDI = 3
+CUPS_SC_STATUS_OK = 1
+CUPS_SC_STATUS_NOT_IMPLEMENTED = 7
+CUPS_SC_BIDI_SUPPORTED = 1
+
+# Phomemo / QY 3-byte status queries: 0x1F 0x11 <cmd>
+STATUS_QUERY_CMDS = (0x07, 0x09, 0x11, 0x12, 0x43)
+MAX_SEND_BUFFER = 8192
 
 # Attempt to load libcups for native sidechannel / backchannel support
 libcups = None
@@ -164,32 +175,56 @@ def parse_uri(uri):
     return raw_mac, channel
 
 
-def handle_sidechannel():
+def is_fd_open(fd):
+    """Check whether a file descriptor is open in the current process."""
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        return True
+    except OSError:
+        return False
+
+
+def read_sidechannel_cmd():
     """
-    Check and respond to CUPS sidechannel queries (e.g. DRAIN_OUTPUT).
+    Read a pending CUPS sidechannel command without blocking.
+    Returns cmd_val (int) or None if no command is waiting.
     """
     if not libcups:
-        return
+        return None
     cmd = ctypes.c_int()
     status = ctypes.c_int()
     buf = ctypes.create_string_buffer(512)
     datalen = ctypes.c_int(512)
 
-    # 0.001s timeout
     res = libcups.cupsSideChannelRead(
         ctypes.byref(cmd),
         ctypes.byref(status),
         buf,
         ctypes.byref(datalen),
-        ctypes.c_double(0.001)
+        ctypes.c_double(0.0)
     )
     if res == 0:
-        # Command received
-        cmd_val = cmd.value
-        # If DRAIN_OUTPUT or GET_BIDI or any query
+        return cmd.value
+    return None
+
+
+def reply_sidechannel(cmd_val, status=CUPS_SC_STATUS_OK, payload=None):
+    """Send a response on the CUPS sidechannel."""
+    if not libcups:
+        return
+    if payload:
+        buf = ctypes.create_string_buffer(payload, len(payload))
         libcups.cupsSideChannelWrite(
             cmd_val,
-            CUPS_SC_STATUS_OK,
+            status,
+            buf,
+            len(payload),
+            ctypes.c_double(1.0)
+        )
+    else:
+        libcups.cupsSideChannelWrite(
+            cmd_val,
+            status,
             None,
             0,
             ctypes.c_double(1.0)
@@ -198,7 +233,7 @@ def handle_sidechannel():
 
 def write_backchannel(data):
     """
-    Sends data received from printer back to CUPS filter.
+    Sends data received from printer back to CUPS filter (FD 3).
     """
     if not data:
         return
@@ -208,13 +243,86 @@ def write_backchannel(data):
             return
         except Exception:
             pass
-    # Fallback to direct FD write
-    for fd in (3, 4):
-        try:
-            os.write(fd, data)
+    try:
+        os.write(CUPS_BC_FD, data)
+    except OSError:
+        pass
+
+
+def expected_frame_len(ptype):
+    """Expected byte length for Phomemo / QY 0x1A backchannel packets."""
+    if ptype == 0x07:
+        return 5   # Hardware version: 1a 07 xx xx xx
+    if ptype == 0x08:
+        return 17  # Serial number: 1a 08 <15 bytes>
+    if ptype in (0x03, 0x05, 0x06, 0x0B, 0x0F, 0x70):
+        return 3   # 3-byte status / event frame
+    return 1
+
+
+def process_printer_rx(rx_buf, in_query_phase, pending_status_reply, force_flush=False):
+    """
+    Reassemble complete 0x1A printer frames and filter out stale/unsolicited
+    OK status packets (0x1A 0x05 / 0x1A 0x06) that would desynchronize
+    rastertoM08F's GetCoverStatus() / GetPaperStatus() state machine on multi-page jobs.
+    """
+    out = bytearray()
+    i = 0
+    n = len(rx_buf)
+
+    while i < n:
+        if rx_buf[i] != 0x1A:
+            out.append(rx_buf[i])
+            i += 1
+            continue
+
+        if i + 1 >= n:
+            if force_flush:
+                out.append(rx_buf[i])
+                i += 1
             break
-        except OSError:
-            pass
+
+        ptype = rx_buf[i + 1]
+        flen = expected_frame_len(ptype)
+        if flen == 1:
+            out.append(rx_buf[i])
+            i += 1
+            continue
+
+        if i + flen > n:
+            if force_flush:
+                out.extend(rx_buf[i:n])
+                i = n
+            break
+
+        frame = bytes(rx_buf[i:i + flen])
+        i += flen
+
+        if ptype == 0x05:
+            # Cover status: 0x98 = closed, 0x99 = open
+            if pending_status_reply == 0x05:
+                out.extend(frame)
+                pending_status_reply = None
+            elif not in_query_phase and frame[2] == 0x99:
+                # Forward unsolicited cover-open error during raster printing
+                out.extend(frame)
+            else:
+                sys.stderr.write(f"DEBUG: Filtered stale cover packet {frame.hex()}\n")
+        elif ptype == 0x06:
+            # Paper status: 0x89 = paper present, 0x88 = out of paper
+            if pending_status_reply == 0x06:
+                out.extend(frame)
+                pending_status_reply = None
+            elif not in_query_phase and frame[2] == 0x88:
+                # Forward unsolicited out-of-paper error during raster printing
+                out.extend(frame)
+            else:
+                sys.stderr.write(f"DEBUG: Filtered stale paper packet {frame.hex()}\n")
+        else:
+            out.extend(frame)
+
+    del rx_buf[:i]
+    return bytes(out), pending_status_reply
 
 
 def print_job(args):
@@ -232,7 +340,7 @@ def print_job(args):
         sys.stderr.write(f"ERROR: Invalid or missing DEVICE_URI: '{uri}'\n")
         return CUPS_BACKEND_STOP
 
-    sys.stderr.write(f"STATE: +connecting-to-device\n")
+    sys.stderr.write("STATE: +connecting-to-device\n")
     sys.stderr.write(f"INFO: Connecting to Bluetooth printer {mac} (channel {channel})...\n")
 
     sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
@@ -259,63 +367,222 @@ def print_job(args):
 
     os.set_blocking(in_fd, False)
     sock.setblocking(False)
+    has_sc = bool(libcups) and is_fd_open(CUPS_SC_FD)
 
     chunk_size = 1024
     total_sent = 0
     input_eof = False
+    conn_closed = False
     send_buffer = bytearray()
 
-    try:
-        while True:
-            # Poll sidechannel
-            handle_sidechannel()
+    # Synchronization state for CUPS sidechannel DRAIN_OUTPUT & status queries
+    since_last_drain_len = 0
+    tail_bytes = bytearray()
+    query_ready_at = 0.0
+    rx_buf = bytearray()
+    rx_last_time = 0.0
+    in_query_phase = False
+    pending_status_reply = None
 
-            # Build select sets
+    def is_pending_3byte_query():
+        return (
+            has_sc and
+            not input_eof and
+            len(send_buffer) == 3 and
+            3 <= since_last_drain_len <= 128 and
+            send_buffer[0] == 0x1F and
+            send_buffer[1] == 0x11 and
+            send_buffer[2] in STATUS_QUERY_CMDS
+        )
+
+    def arm_query_state(query_cmd):
+        nonlocal in_query_phase, pending_status_reply
+        service_printer_rx()
+        in_query_phase = True
+        if query_cmd == 0x12:
+            pending_status_reply = 0x05
+        elif query_cmd == 0x11:
+            pending_status_reply = 0x06
+        else:
+            pending_status_reply = None
+
+    def read_available_input(max_bytes=None):
+        nonlocal input_eof, since_last_drain_len, tail_bytes, query_ready_at
+        read_now = 0
+        while not input_eof:
+            if max_bytes is not None and read_now >= max_bytes:
+                break
+            to_read = chunk_size if max_bytes is None else min(chunk_size, max_bytes - read_now)
+            try:
+                data = os.read(in_fd, to_read)
+                if data:
+                    send_buffer.extend(data)
+                    read_now += len(data)
+                    since_last_drain_len += len(data)
+                    tail_bytes = bytearray((tail_bytes + data)[-3:])
+                    if is_pending_3byte_query():
+                        query_ready_at = time.monotonic() + 0.05
+                else:
+                    input_eof = True
+                    break
+            except BlockingIOError:
+                break
+
+    def service_printer_rx():
+        nonlocal conn_closed, rx_last_time, pending_status_reply
+        while True:
+            try:
+                resp = sock.recv(1024)
+                if resp:
+                    sys.stderr.write(f"DEBUG: Printer returned {len(resp)} bytes: {resp.hex()}\n")
+                    rx_buf.extend(resp)
+                    rx_last_time = time.monotonic()
+                    to_forward, pending_status_reply = process_printer_rx(
+                        rx_buf, in_query_phase, pending_status_reply, force_flush=False
+                    )
+                    if to_forward:
+                        write_backchannel(to_forward)
+                else:
+                    sys.stderr.write("WARNING: Printer closed connection unexpectedly.\n")
+                    conn_closed = True
+                    break
+            except BlockingIOError:
+                break
+            except ConnectionResetError:
+                conn_closed = True
+                break
+
+    def send_step(limit=None):
+        """Send up to chunk_size (or limit) bytes from send_buffer to Bluetooth socket."""
+        nonlocal total_sent
+        if not send_buffer:
+            return
+        nbytes = chunk_size if limit is None else min(chunk_size, limit)
+        if nbytes <= 0:
+            return
+        try:
+            sent = sock.send(send_buffer[:nbytes])
+            if sent > 0:
+                del send_buffer[:sent]
+                total_sent += sent
+                time.sleep(0.002)
+        except (BlockingIOError, socket.error) as e:
+            if not isinstance(e, BlockingIOError):
+                sys.stderr.write(f"DEBUG: Socket send error: {e}\n")
+
+    def drain_until(target_remaining, deadline):
+        """Transmit send_buffer down to target_remaining bytes while servicing RX."""
+        while len(send_buffer) > target_remaining and not conn_closed:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            wait = min(0.02, max(0.0, deadline - now))
+            try:
+                r_rdy, w_rdy, _ = select.select([sock], [sock], [], wait)
+            except (select.error, ValueError):
+                break
+            if sock in r_rdy:
+                service_printer_rx()
+            if sock in w_rdy and len(send_buffer) > target_remaining:
+                send_step(len(send_buffer) - target_remaining)
+
+    def handle_sidechannel_cmd(cmd_val):
+        nonlocal since_last_drain_len, in_query_phase, pending_status_reply
+        if cmd_val == CUPS_SC_CMD_GET_BIDI:
+            reply_sidechannel(cmd_val, CUPS_SC_STATUS_OK, bytes([CUPS_SC_BIDI_SUPPORTED]))
+            return
+
+        if cmd_val != CUPS_SC_CMD_DRAIN_OUTPUT:
+            reply_sidechannel(cmd_val, CUPS_SC_STATUS_OK)
+            return
+
+        # Pull all bytes the filter flushed to stdout right before DRAIN_OUTPUT
+        read_available_input()
+
+        is_status_query = (
+            3 <= since_last_drain_len <= 128 and
+            len(tail_bytes) == 3 and
+            tail_bytes[0] == 0x1F and
+            tail_bytes[1] == 0x11 and
+            tail_bytes[2] in STATUS_QUERY_CMDS
+        )
+        since_last_drain_len = 0
+
+        if is_status_query:
+            query_cmd = tail_bytes[2]
+            # Status queries in rastertoM08F use a 10.0s sidechannel timeout;
+            # drain all preceding page data first before sending the 3-byte query.
+            deadline = time.monotonic() + 9.0
+            if len(send_buffer) > 3:
+                drain_until(3, deadline)
+
+            arm_query_state(query_cmd)
+            drain_until(0, deadline)
+            reply_sidechannel(cmd_val, CUPS_SC_STATUS_OK)
+        else:
+            # SendNow() during bitmap streaming uses a 0.100s sidechannel timeout;
+            # cap drain wait at 70ms so we always reply before libcups times out.
+            in_query_phase = False
+            pending_status_reply = None
+            deadline = time.monotonic() + 0.070
+            drain_until(0, deadline)
+            reply_sidechannel(cmd_val, CUPS_SC_STATUS_OK)
+
+    try:
+        while not conn_closed:
+            now = time.monotonic()
+            # Flush any incomplete trailing RX bytes if idle > 50ms
+            if rx_buf and (now - rx_last_time) > 0.05:
+                to_forward, pending_status_reply = process_printer_rx(
+                    rx_buf, in_query_phase, pending_status_reply, force_flush=True
+                )
+                if to_forward:
+                    write_backchannel(to_forward)
+
+            holding_query = is_pending_3byte_query() and now < query_ready_at
+
+            # Build select sets (apply backpressure on in_fd when send_buffer >= MAX_SEND_BUFFER)
             r_list = [sock]
-            if not input_eof:
+            if not input_eof and len(send_buffer) < MAX_SEND_BUFFER:
                 r_list.append(in_fd)
-            w_list = [sock] if send_buffer else []
+            if has_sc:
+                r_list.append(CUPS_SC_FD)
+            w_list = [sock] if (send_buffer and not holding_query) else []
 
             try:
-                r_ready, w_ready, _ = select.select(r_list, w_list, [], 0.05)
+                r_ready, w_ready, _ = select.select(r_list, w_list, [], 0.02)
             except (select.error, ValueError):
                 break
 
-            # Read from printer (responses to queries like 1f 11 07)
+            # 1. Read from printer backchannel
             if sock in r_ready:
-                try:
-                    resp = sock.recv(1024)
-                    if resp:
-                        sys.stderr.write(f"DEBUG: Printer returned {len(resp)} bytes: {resp.hex()}\n")
-                        write_backchannel(resp)
-                    else:
-                        sys.stderr.write("WARNING: Printer closed connection unexpectedly.\n")
+                service_printer_rx()
+                if conn_closed:
+                    break
+
+            # 2. Handle CUPS sidechannel requests immediately
+            if has_sc and CUPS_SC_FD in r_ready:
+                while True:
+                    sc_cmd = read_sidechannel_cmd()
+                    if sc_cmd is None:
                         break
-                except (BlockingIOError, ConnectionResetError):
-                    pass
+                    handle_sidechannel_cmd(sc_cmd)
 
-            # Read input data from filter / file
-            if in_fd in r_ready and not input_eof:
-                try:
-                    data = os.read(in_fd, chunk_size)
-                    if data:
-                        send_buffer.extend(data)
-                    else:
-                        input_eof = True
-                except BlockingIOError:
-                    pass
+            # 3. Read input data from filter / file (with buffer backpressure)
+            if in_fd in r_ready and not input_eof and len(send_buffer) < MAX_SEND_BUFFER:
+                prev_len = len(send_buffer)
+                read_available_input(MAX_SEND_BUFFER - len(send_buffer))
+                # If non-query raster stream exceeds status query size, exit query phase
+                if since_last_drain_len > 128 and len(send_buffer) > prev_len:
+                    in_query_phase = False
+                    pending_status_reply = None
 
-            # Write buffered data to printer socket
-            if sock in w_ready and send_buffer:
-                try:
-                    sent = sock.send(send_buffer[:chunk_size])
-                    if sent > 0:
-                        del send_buffer[:sent]
-                        total_sent += sent
-                        # Slight delay to respect thermal printer buffer
-                        time.sleep(0.002)
-                except (BlockingIOError, socket.error) as e:
-                    sys.stderr.write(f"DEBUG: Socket send error: {e}\n")
+            # 4. Write buffered data to printer socket
+            if sock in w_ready and send_buffer and not (is_pending_3byte_query() and time.monotonic() < query_ready_at):
+                if is_pending_3byte_query():
+                    arm_query_state(send_buffer[2])
+                    since_last_drain_len = 0
+                send_step()
 
             # Check if finished
             if input_eof and not send_buffer:
@@ -329,7 +596,7 @@ def print_job(args):
     finally:
         try:
             sock.close()
-        except:
+        except Exception:
             pass
         if input_file:
             input_file.close()
